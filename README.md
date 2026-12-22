@@ -1,5 +1,9 @@
 # MeetingSpeaker 5R
 
+**[win19 接入与验证](docs/Win19_ZH.md)** · [4 轨影子配置](speaker_rec_win19_4slot.yaml) · [30 分钟合成回放](experiments/win19_smoke.py)
+
+新版默认关闭额外同步声纹计算。短句补算和半段校验仅在显式分配预算后启用。多尺度重建由宿主调度，详见 win19 接入说明。
+
 [五轮流式升级、协议适配与回放验证](docs/Streaming_Evidence_ZH.md)
 
 用于长时会议的流式说话人识别系统。融合 ASR 字词时间戳、换人标记、Nemotron-3 分轨活动和 ResNet34-LM 声纹。最近五轮非空 ASR 结果可修订，冻结后的高质量语音用于维护会内声纹库。

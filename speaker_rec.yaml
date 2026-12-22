@@ -33,3 +33,13 @@ future_ms: 760
 stability_ms: 1500
 stability_cos: 0.50
 word_margin: 0.20
+# Production hot path. Inputs already carrying stable timestamps need no extra delay.
+slots: 8
+extra_embeddings: 0
+max_backlog_ms: 2500
+right_context_ms: 0
+switch_context_ms: 0
+short_context_ms: 0
+multi_window: true
+joint_boundaries: true
+new_ids_per_minute: 12

@@ -57,6 +57,7 @@ def replay(audio, asr, diarizer, session):
         session.push_activity(tail)
         if abs(session.activity.end * 160 - start) > 160:
             raise ValueError("clock drift >10ms at EOS, check processor and frame time")
+        session.seal_activity()
         yield from session.refresh()
         while ev:
             if any(wd["end_ms"] * 16 > start for wd in ev["words"]):
@@ -78,6 +79,9 @@ def main():
         "--plugin", help="trusted Python module exporting build(args) -> dict"
     )
     a.add_argument("--audit")
+    a.add_argument(
+        "--trace", help="optional raw activity and pre-freeze decision JSONL"
+    )
     args = a.parse_args()
     components = importlib.import_module(args.plugin).build(args) if args.plugin else {}
     if "diarizer" not in components and not args.nemotron:
@@ -89,15 +93,27 @@ def main():
         args.resnet, args.device, components.get("factory"), components.get("fbank")
     )
     with (
-        open(args.audit, "w", encoding="utf8") if args.audit else nullcontext()
-    ) as audit:
+        (
+            open(args.trace, "w", encoding="utf8") if args.trace else nullcontext()
+        ) as trace,
+        (
+            open(args.audit, "w", encoding="utf8") if args.audit else nullcontext()
+        ) as audit,
+    ):
         session = Session(
             enc,
             components.get("compare"),
             Config.load(args.config),
-            (lambda row: print(json.dumps(row, ensure_ascii=False), file=audit))
-            if audit
-            else None,
+            (
+                (lambda row: print(json.dumps(row, ensure_ascii=False), file=audit))
+                if audit
+                else None
+            ),
+            trace=(
+                (lambda record: print(json.dumps(record), file=trace))
+                if trace
+                else None
+            ),
         )
         for sid, x in components.get("enroll", {}).items():
             session.bank.enroll(sid, x)

@@ -15,7 +15,9 @@ class Clip:
     start_ms: int
     audio: np.ndarray
     probs: np.ndarray
-    changes_ms: tuple = ()  # absolute word times in the original recording, before the new speaker
+    changes_ms: (
+        tuple
+    ) = ()  # absolute word times in the original recording, before the new speaker
 
 
 def purify(bank, name, clips, *, compare=None, apply=False):
@@ -40,7 +42,7 @@ def purify(bank, name, clips, *, compare=None, apply=False):
             clip.start_ms < seen_until
             or clip.start_ms < 0
             or len(x) % 160
-            or p.shape != (len(x) // 160, 8)
+            or p.shape != (len(x) // 160, c.slots)
             or not np.all((p >= 0) & (p <= 1))
         ):
             raise ValueError("expected disjoint 10ms-aligned PCM and activity")

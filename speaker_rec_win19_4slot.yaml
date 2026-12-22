@@ -1,0 +1,13 @@
+# win19 shadow profile for an external 4-slot, 10 ms probability stream.
+# Unlisted keys use Config defaults. An explicit stable watermark replaces these delays.
+slots: 4
+rounds: 5
+extra_embeddings: 0
+max_checks: 4
+max_backlog_ms: 2500
+new_ids_per_minute: 12
+right_context_ms: 320
+switch_context_ms: 800
+short_context_ms: 1000
+multi_window: true
+joint_boundaries: true

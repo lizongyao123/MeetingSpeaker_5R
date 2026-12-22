@@ -45,7 +45,41 @@ class Config:
     stability_cos: float = 0.50
     word_margin: float = 0.20
 
+    slots: int = 8
+    extra_embeddings: int = 0
+    max_backlog_ms: int = 2500
+    right_context_ms: int = 0
+    switch_context_ms: int = 0
+    short_context_ms: int = 0
+    multi_window: bool = True
+    joint_boundaries: bool = True
+    new_ids_per_minute: int = 12
+
     def __post_init__(self):
+        for key in (
+            "slots",
+            "extra_embeddings",
+            "max_checks",
+            "max_backlog_ms",
+            "right_context_ms",
+            "switch_context_ms",
+            "short_context_ms",
+            "new_ids_per_minute",
+        ):
+            value = getattr(self, key)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"invalid {key}")
+        if (
+            self.slots not in (4, 8)
+            or not self.max_backlog_ms
+            or not self.new_ids_per_minute
+        ):
+            raise ValueError("invalid slot count or budget")
+        if (
+            type(self.multi_window) is not bool
+            or type(self.joint_boundaries) is not bool
+        ):
+            raise ValueError("expected boolean flags")
         if not (
             0 <= self.slot_prior_ms <= self.history_ms
             and 0 <= self.future_ms <= 1000
@@ -124,6 +158,7 @@ class Profile:
     samples: tuple
     scales: np.ndarray
     updated: int
+    tentative: bool = False
 
     @property
     def anchor(self):
@@ -166,6 +201,8 @@ def score(query, profile, now, c):
         else ("sleeping" if now - profile.updated >= c.active_ms else "active")
     )
     threshold = getattr(c, state)
+    if profile.tentative:
+        threshold = max(0.65, threshold)
     values = np.clip(profile.scales @ query, -1.0, 1.0)
     peak = float(values.max())
     median = float(np.median(values))
@@ -204,8 +241,11 @@ class Bank:
         self.version = 0
         self.pending = {}
         self.slots = {}
+        self.dirty = {}
+        self.embedding_calls = 0
 
     def embed(self, audio):
+        self.embedding_calls += 1
         return unit(self.encoder(audio))
 
     def stability(self, wave):
@@ -233,7 +273,7 @@ class Bank:
         self.profiles[name] = Profile(name, s, (), s.vec[None], 0)
         self.version += 1
 
-    def rebuild(self, name, items, now):
+    def rebuild(self, name, items, now, *, deferred=False, tentative=False):
         """Recompute bounded gallery using independent sources. Reject contaminants first."""
         old = self.profiles.get(name)
         reg = old.reg if old else None
@@ -263,6 +303,32 @@ class Bank:
         pool = [best] + [s for s in reversed(kept) if s is not best][
             : self.cfg.max_samples - 1
         ]
+        if deferred:
+            refs = ([reg.vec] if reg else []) + [s.vec for s in pool]
+        else:
+            refs = self._multiscale(reg, pool)
+        proposal = Profile(
+            name,
+            reg,
+            tuple(pool),
+            np.stack(refs),
+            max(now, max(x.b for x in kept), old.updated if old else 0),
+            tentative=not reg
+            and len(pool) == 1
+            and (tentative or bool(old and old.tentative)),
+        )
+        if old:
+            self.previous[name] = old
+        self.profiles[name] = proposal
+        if deferred and not proposal.tentative:
+            self.dirty[name] = proposal
+        else:
+            self.dirty.pop(name, None)
+        self.rejected = (self.rejected + [(name, s.a, s.b) for s in rejected])[-128:]
+        self.version += 1
+        return True
+
+    def _multiscale(self, reg, pool):
         refs = [reg.vec] if reg else []
         # Limit re-encoding cost. Only full windows, no duplicated padded scales.
         audio = np.concatenate([s.audio for s in pool])[
@@ -284,21 +350,41 @@ class Bank:
             )
             if all(float(v @ x) < 0.999999 for x in refs):
                 refs.append(v)
-        proposal = Profile(
-            name,
-            reg,
-            tuple(pool),
-            np.stack(refs),
-            max(now, max(x.b for x in kept), old.updated if old else 0),
+        return refs
+
+    def maintenance_job(self):
+        """Take the latest immutable profile snapshot on the owning actor."""
+        return next(iter(self.dirty.values()), None)
+
+    @staticmethod
+    def compute_scales(snapshot, encoder, config):
+        """Call on a separate worker with a dedicated encoder and no live cache."""
+        worker = Bank(encoder, config)
+        return np.stack(worker._multiscale(snapshot.reg, snapshot.samples))
+
+    def publish_scales(self, snapshot, scales):
+        name = snapshot.name
+        current = self.profiles.get(name)
+        if (
+            self.dirty.get(name) is not snapshot
+            or current is None
+            or current.samples is not snapshot.samples
+        ):
+            return False
+        matrix = np.asarray(scales, dtype=np.float32)
+        if matrix.ndim != 2 or not 1 <= len(matrix) <= 12:
+            raise ValueError("invalid scales")
+        from dataclasses import replace
+
+        self.profiles[name] = replace(
+            current, scales=np.stack([unit(x) for x in matrix])
         )
-        if old:
-            self.previous[name] = old
-        self.profiles[name] = proposal
-        self.rejected = (self.rejected + [(name, s.a, s.b) for s in rejected])[-128:]
+        self.dirty.pop(name)
         self.version += 1
         return True
 
     def rollback(self, name):
+        self.dirty.pop(name, None)
         self.profiles[name] = self.previous.pop(name)
         self.version += 1
 

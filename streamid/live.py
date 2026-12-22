@@ -8,10 +8,18 @@ class Meeting:
     """All methods return lists of replacement events. Serialize calls on one worker."""
 
     def __init__(
-        self, diarizer, encode, *, compare=None, enroll=None, config=None, audit=None
+        self,
+        diarizer,
+        encode,
+        *,
+        compare=None,
+        enroll=None,
+        config=None,
+        audit=None,
+        trace=None,
     ):
         self.diarizer = diarizer
-        self.session = Session(encode, compare, config, audit)
+        self.session = Session(encode, compare, config, audit, trace=trace)
         for speaker, reference in (enroll or {}).items():
             self.session.bank.enroll(speaker, reference)
         self.eos = False
@@ -39,6 +47,7 @@ class Meeting:
         self.session.push_activity(self.diarizer.push([], last=True))
         if abs(self.session.activity.end * 160 - self.session.audio.end) > 160:
             raise ValueError("clock drift >10ms at EOS")
+        self.session.seal_activity()
         return self.session.refresh()
 
     def finish(self):

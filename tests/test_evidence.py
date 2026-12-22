@@ -9,8 +9,8 @@ def encode(x):
     return np.bincount(np.rint(x * 100).astype(int), minlength=256).astype("f")
 
 
-def session(audit=None):
-    s = Session(encode, audit=audit)
+def session(audit=None, *, extras=0):
+    s = Session(encode, audit=audit, config=Config(extra_embeddings=extras))
     for i, n in enumerate("AB", 1):
         s.bank.enroll(n, np.full(16000, i / 100))
     return s
@@ -40,7 +40,7 @@ def test_silent_slot_change_not_carried():
 
 def test_provisional_context_never_enrolls():
     trace = []
-    s = session(trace.append)
+    s = session(trace.append, extras=1)
     feed(s, 240, 2, 1)
     assert (
         s.submit(1, [Word("嗯", 0, 240, True)])[0]["segments"][0]["speaker"]
@@ -67,7 +67,7 @@ def test_context_cannot_cross_change():
 
 def test_montage_does_not_pollute():
     rows = []
-    s = session(rows.append)
+    s = session(rows.append, extras=2)
     feed(s, 1200)
     feed(s, 1200, 2)
     s.submit(1, [Word("剪辑", 0, 2400)])

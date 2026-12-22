@@ -35,6 +35,13 @@ class Turn:
     prior_only: bool = False
     blocked: str | None = None
     bank_at_score: int = 0
+    frame_scores: tuple = ()
+    windows: dict = field(default_factory=dict)
+    boundary_ids: dict = field(default_factory=dict)
+    frame_coverage: float = 0.0
+    ready_ms: int = 0
+    epoch: int = 0
+    shifted_join: str | None = None
 
     @property
     def a(self):
@@ -49,6 +56,9 @@ def transition(prev, cur, turn, c):
     if not prev or prev == UNK or cur == UNK:
         return 0.0
     kind = turn.change
+    if kind == "acoustic" and prev == cur == turn.shifted_join:
+        # ASR marked this switch one short turn earlier. Do not charge it twice.
+        return 0.0
     p = getattr(c, "p_" + kind)
     # A missing CHG is weak evidence. Avoid forcing UNKNOWN on an independently
     # strong match. An explicit false alarm requires much stronger counterevidence.
@@ -103,7 +113,7 @@ def decode(turns, last, c):
 
 
 def runs(p, c):
-    """Stable solo runs in a [T,8] activity tensor. No argmax on silence."""
+    """Stable solo runs in a [T,K] activity tensor. No argmax on silence."""
     hi = p.argmax(1)
     active = np.where((p.max(1) >= c.activity) & ((p > c.other).sum(1) == 1), hi, -1)
     breaks = np.r_[0, 1 + np.flatnonzero(np.diff(active)), len(active)]

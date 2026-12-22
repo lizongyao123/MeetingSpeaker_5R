@@ -26,7 +26,7 @@ class SlotHistory:
 
     def __init__(self, config):
         self.c = config
-        self.votes = [deque(maxlen=64) for _ in range(8)]
+        self.votes = [deque(maxlen=64) for _ in range(config.slots)]
         self.conflicts = {}
 
     def observe(self, slot, name, end):
