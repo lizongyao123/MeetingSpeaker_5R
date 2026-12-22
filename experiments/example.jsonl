@@ -1,0 +1,5 @@
+{"meeting": "m1", "unit": "1", "gold": "B", "online": "A", "stock": "A", "proposal": "B", "vp": "undecided", "only_vp_block": true, "frame_pass": true, "stable": true, "overlap_risk": false, "online_anchor_valid": false}
+{"meeting": "m2", "unit": "1", "gold": "A", "online": "A", "stock": "B", "proposal": "B", "vp": "online", "only_vp_block": false, "frame_pass": true, "stable": true, "overlap_risk": false, "online_anchor_valid": true}
+{"meeting": "m1", "unit": "2", "gold": "B", "online": "A", "stock": "C", "proposal": "B", "vp": "missing", "only_vp_block": false, "frame_pass": true, "stable": true, "overlap_risk": false, "online_anchor_valid": false, "online_error": "near", "stock_error": "far"}
+{"meeting": "m1", "unit": "3", "gold": "A", "online": "A", "stock": "A", "proposal": "B", "vp": "undecided", "only_vp_block": true, "frame_pass": true, "stable": false, "overlap_risk": false, "online_anchor_valid": false}
+{"meeting": "m1", "unit": "4", "gold": "A", "online": "A", "stock": "A", "proposal": "A", "vp": "missing", "only_vp_block": false, "frame_pass": true, "stable": true, "overlap_risk": false, "online_anchor_valid": false}

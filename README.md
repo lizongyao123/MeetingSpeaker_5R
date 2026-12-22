@@ -21,3 +21,12 @@ python -m pytest -q
 - 从 [Meeting](streamid/live.py) 接入实时 PCM 和 ASR 回调。每场会议使用独立实例。已运行分轨服务时可直接向 [Session](streamid/session.py) 送入活动概率。
 - 使用 [回放工具](streamid/replay.py) 比较固定字词序列的身份归属。使用 [历史声纹提纯工具](streamid/purify.py) 前，先确认目标锚点和原始时间轴。
 - 模型权重、私有判同函数和真实会议录音均需自行提供。自动化测试验证功能逻辑与接口，真实识别质量需用现场数据标定。
+
+## AliMeeting 会话尾改判实验
+
+[配对回放说明](experiments/README.md)涵盖未决声纹放行、在线身份保护及联合策略的对照评测。示例只含构造数据。
+
+```bash
+python -m unittest discover -s experiments -v
+python experiments/tail_ablation.py experiments/example.jsonl
+```
