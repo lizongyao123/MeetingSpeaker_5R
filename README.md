@@ -1,5 +1,7 @@
 # MeetingSpeaker 5R
 
+**[win20 弱候选补判、L2 状态回放与块级纪要](docs/Win20_ZH.md)** · [四轨新配置](speaker_rec_win20_4slot.yaml) · [四轨对照](speaker_rec_win19_4slot.yaml)
+
 **[win19 接入与验证](docs/Win19_ZH.md)** · [4 轨影子配置](speaker_rec_win19_4slot.yaml) · [30 分钟合成回放](experiments/win19_smoke.py)
 
 新版默认关闭额外同步声纹计算。短句补算和半段校验仅在显式分配预算后启用。多尺度重建由宿主调度，详见 win19 接入说明。

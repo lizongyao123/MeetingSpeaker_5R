@@ -42,6 +42,22 @@ class Turn:
     ready_ms: int = 0
     epoch: int = 0
     shifted_join: str | None = None
+    retrieval: tuple = ()
+    gallery_ids: tuple = ()
+
+    @property
+    def vp_state(self):
+        if any(m.check is False for m in self.matches):
+            return "conflict"
+        if any(m.check is True for m in self.matches):
+            return (
+                "verified"
+                if any(m.check is True and m.good for m in self.matches)
+                else "inconclusive"
+            )
+        if any(m.good for m in self.matches):
+            return "support"
+        return "weak" if self.matches else "missing"
 
     @property
     def a(self):

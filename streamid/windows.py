@@ -79,7 +79,7 @@ def add_boundary_candidates(turns, history, reset_at, c):
             or t.overlap > c.max_overlap
             or t.blocked not in (None, "weak_word_margin")
             or max(t.frame_scores) < 0.4
-            or t.matches
+            or (t.matches and (not c.weak_recall or t.vp_state != "weak"))
             or t.proposed
             or t.context is not None
         ):
@@ -112,7 +112,27 @@ def add_boundary_candidates(turns, history, reset_at, c):
             if len(names) != 1:
                 continue
             name = names.pop()
-            if slot == t.slot and any(
+            if t.matches:
+                # Weak retrieval is neither a positive ID nor a veto. Only direct,
+                # unambiguous evidence from a known neighbour may resolve it.
+                if (
+                    name.startswith("~")
+                    or support < 0.60
+                    or not any(
+                        u.slot == slot
+                        and u.proposed == name
+                        and u.matches
+                        and u.matches[0].good
+                        and u.matches[0].trusted >= 0.60
+                        and (
+                            len(u.matches) == 1
+                            or u.matches[0].score - u.matches[1].score >= c.min_gap
+                        )
+                        for u in neighbours
+                    )
+                ):
+                    continue
+            if (slot == t.slot or t.matches) and any(
                 (t if u.a < t.a else u).change in ("asr", "both")
                 for u in neighbours
                 if u.slot == slot

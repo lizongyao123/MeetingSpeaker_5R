@@ -67,6 +67,12 @@ def replay(audio, asr, diarizer, session):
         yield from session.finish()
 
 
+def _private_open(path, flags):
+    import os
+
+    return os.open(path, flags, 0o600)
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__)
     a.add_argument("wav")
@@ -79,10 +85,14 @@ def main():
         "--plugin", help="trusted Python module exporting build(args) -> dict"
     )
     a.add_argument("--audit")
+    a.add_argument("--state", help="opt-in sensitive L2 JSONL, creates a new file")
+
     a.add_argument(
         "--trace", help="optional raw activity and pre-freeze decision JSONL"
     )
     args = a.parse_args()
+    if args.state and args.state in (args.trace, args.audit):
+        a.error("state, trace and audit must use separate files")
     components = importlib.import_module(args.plugin).build(args) if args.plugin else {}
     if "diarizer" not in components and not args.nemotron:
         a.error("pass --nemotron or provide diarizer via plugin")
@@ -93,6 +103,11 @@ def main():
         args.resnet, args.device, components.get("factory"), components.get("fbank")
     )
     with (
+        (
+            open(args.state, "x", encoding="utf8", opener=_private_open)
+            if args.state
+            else nullcontext()
+        ) as state,
         (
             open(args.trace, "w", encoding="utf8") if args.trace else nullcontext()
         ) as trace,
@@ -117,6 +132,12 @@ def main():
         )
         for sid, x in components.get("enroll", {}).items():
             session.bank.enroll(sid, x)
+        if state:
+            from .state_replay import Recorder
+
+            session = Recorder(
+                session, lambda row: print(json.dumps(row, allow_nan=False), file=state)
+            )
         for e in replay(args.wav, args.asr, d, session):
             print(json.dumps(e, ensure_ascii=False), flush=True)
 

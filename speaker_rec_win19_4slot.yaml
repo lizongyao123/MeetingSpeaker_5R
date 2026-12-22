@@ -11,3 +11,4 @@ switch_context_ms: 800
 short_context_ms: 1000
 multi_window: true
 joint_boundaries: true
+weak_recall: false

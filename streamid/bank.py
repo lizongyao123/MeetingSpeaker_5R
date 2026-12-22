@@ -53,6 +53,7 @@ class Config:
     short_context_ms: int = 0
     multi_window: bool = True
     joint_boundaries: bool = True
+    weak_recall: bool = True
     new_ids_per_minute: int = 12
 
     def __post_init__(self):
@@ -78,6 +79,7 @@ class Config:
         if (
             type(self.multi_window) is not bool
             or type(self.joint_boundaries) is not bool
+            or type(self.weak_recall) is not bool
         ):
             raise ValueError("expected boolean flags")
         if not (

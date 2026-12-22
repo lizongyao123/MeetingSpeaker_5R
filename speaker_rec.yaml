@@ -43,3 +43,4 @@ short_context_ms: 0
 multi_window: true
 joint_boundaries: true
 new_ids_per_minute: 12
+weak_recall: true

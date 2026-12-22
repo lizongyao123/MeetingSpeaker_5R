@@ -88,6 +88,7 @@ class Session:
         )
         self.births = []
         self.trace = trace
+        self._tape = None
         self.epoch = 0
         self.last_id = -1
         self.last_ms = 0
@@ -195,12 +196,16 @@ class Session:
         key = (x, y)
         if key not in self.features:
             wave = self.audio.read(x * 16, y * 16)
-            if wave is None or not np.any(wave):
+            if wave is None:
+                return
+            if self._tape is not None:
+                vec = self._tape.vector(key, wave, self.bank)
+            else:
+                vec = self.bank.embed(wave) if np.any(wave) else None
+            if vec is None:
                 return
             self.stats["primary"] += 1
-            self.features[key] = Sample(
-                x, y, self.bank.embed(wave), wave.copy(), t.solo
-            )
+            self.features[key] = Sample(x, y, vec, wave.copy(), t.solo)
             if len(self.features) > 160:
                 self.features.popitem(last=False)
         t.sample = self.features[key]
@@ -442,7 +447,10 @@ class Session:
                 return None
             self.budget -= 1
             self.stats["checks"] += 1
-            flag = self.compare(reference.audio.copy(), s.audio.copy())
+            if self._tape is not None:
+                flag = self._tape.verify(reference, s, self)
+            else:
+                flag = self.compare(reference.audio.copy(), s.audio.copy())
             if flag is not None and type(flag) not in (bool, np.bool_):
                 raise TypeError("compare must return bool or None")
             self.checks[key] = None if flag is None else bool(flag)
@@ -457,6 +465,10 @@ class Session:
             return
         refs = {p.name: p for p in self._references(s)}
         all_scores = [score(s.vec, r, t.a, c) for r in refs.values()]
+        if self.audit or self._tape is not None:
+            t.retrieval = tuple(
+                m.name for m in sorted(all_scores, key=lambda m: -m.score)[:3]
+            )
         t.raw_peak = max((m.peak for m in all_scores), default=-1.0)
         if len(refs) < len(self.bank.profiles):
             # Never create a duplicate identity solely because its evidence was excluded.
@@ -509,6 +521,8 @@ class Session:
             ) or t.blocked == "unstable_halves":
                 barriers.add(idx)
             last_slot = t.slot
+            if self._tape is not None:
+                t.gallery_ids = tuple(self.bank.profiles)
             t.bank_at_score = self.bank.version
             t.raw_peak = -1.0
             t.evidence = {UNK: 0.23}
@@ -959,6 +973,11 @@ class Session:
                         read_only=t.prior_only,
                         proposed=t.proposed,
                         evidence=dict(t.evidence),
+                        retrieval=t.retrieval,
+                        vp_state=t.vp_state,
+                        weak_recall=bool(
+                            t.matches and t.boundary_ids and t.vp_state == "weak"
+                        ),
                         scores=[m.report() for m in t.matches],
                         final=final,
                     )
@@ -1003,6 +1022,8 @@ class Session:
         self._joint(turns)
         r = self.queue[0]
         self._freeze(r, turns)
+        if self._tape is not None:
+            self._tape.freeze(r, turns, self)
         if self.trace:
             self.trace(
                 dict(
