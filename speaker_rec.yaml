@@ -28,3 +28,8 @@ p_both: 0.99
 p_asr: 0.95
 p_acoustic: 0.75
 p_none: 0.08
+history_ms: 90000
+future_ms: 760
+stability_ms: 1500
+stability_cos: 0.50
+word_margin: 0.20

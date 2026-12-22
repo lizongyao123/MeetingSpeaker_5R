@@ -87,7 +87,11 @@ def purify(bank, name, clips, *, compare=None, apply=False):
                         and end > profile.anchor.a
                     ):
                         ok = False
+                    stability = bank.stability(wave)
+                    if stability is not None and stability < c.stability_cos:
+                        ok = False
                     row = {
+                        "stability": stability,
                         "start_ms": start,
                         "end_ms": end,
                         "anchor": anchor,

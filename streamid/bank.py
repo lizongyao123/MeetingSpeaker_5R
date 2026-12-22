@@ -39,7 +39,21 @@ class Config:
     p_acoustic: float = 0.75
     p_none: float = 0.08
 
+    history_ms: int = 90000
+    future_ms: int = 760
+    stability_ms: int = 1500
+    stability_cos: float = 0.50
+    word_margin: float = 0.20
+
     def __post_init__(self):
+        if not (
+            0 <= self.slot_prior_ms <= self.history_ms
+            and 0 <= self.future_ms <= 1000
+            and self.stability_ms >= 2 * self.min_query_ms
+            and 0 <= self.stability_cos <= 1
+            and 0 <= self.word_margin <= 1
+        ):
+            raise ValueError("invalid context or quality thresholds")
         if (
             not 1 <= self.rounds <= 5
             or self.buffer_s < 10
@@ -193,6 +207,14 @@ class Bank:
 
     def embed(self, audio):
         return unit(self.encoder(audio))
+
+    def stability(self, wave):
+        if len(wave) < 16 * self.cfg.stability_ms:
+            return None
+        mid = len(wave) // 2
+        if not np.any(wave[:mid]) or not np.any(wave[mid:]):
+            return -1.0
+        return float(self.embed(wave[:mid]) @ self.embed(wave[mid:]))
 
     def enroll(self, name, audio):
         from .models import pcm

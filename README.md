@@ -1,5 +1,7 @@
 # MeetingSpeaker 5R
 
+[五轮流式升级、协议适配与回放验证](docs/Streaming_Evidence_ZH.md)
+
 用于长时会议的流式说话人识别系统。融合 ASR 字词时间戳、换人标记、Nemotron-3 分轨活动和 ResNet34-LM 声纹。最近五轮非空 ASR 结果可修订，冻结后的高质量语音用于维护会内声纹库。
 
 [完整设计文档与接入示例](docs/MeetingSpeaker_Design_ZH.md) · [参数配置](speaker_rec.yaml) · [模型适配示例](examples/private_backend.py) · [测试说明](TEST_RESULTS.txt)

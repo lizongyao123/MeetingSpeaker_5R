@@ -9,6 +9,7 @@ import numpy as np
 from .bank import Bank, Config, Sample, score
 from .decoder import UNK, Turn, boundaries, decode, runs
 from .models import pcm
+from .context import SlotHistory, word_stats
 
 
 @dataclass(frozen=True)
@@ -82,9 +83,20 @@ class Session:
         self.prev_slot = None
         self.queue = []
         self.features = OrderedDict()
+        self.stabilities = OrderedDict()
         self.checks = OrderedDict()
         self.closed = False
         self.reserved = {}
+        self.history = SlotHistory(self.c)
+        self.reset_at = 0
+
+    def reset_slots(self):
+        """Call on diarizer restart, retaining identity profiles and frozen results."""
+        self._open()
+        self.reset_at = self.activity.end * 10
+        self.history = SlotHistory(self.c)
+        self.bank.slots.clear()
+        self.prev_slot = None
 
     def _open(self):
         if self.closed:
@@ -106,7 +118,7 @@ class Session:
         self.activity.append(p)
 
     def _sample(self, t, solo_runs):
-        if t.overlap > self.c.max_overlap or not solo_runs:
+        if not solo_runs:
             return
         a, b, _k = max(solo_runs, key=lambda r: r[1] - r[0])
         x = max(t.a, (t.a // 10 + a) * 10)
@@ -128,6 +140,88 @@ class Session:
             if len(self.features) > 160:
                 self.features.popitem(last=False)
         t.sample = self.features[key]
+        if key not in self.stabilities:
+            self.stabilities[key] = self.bank.stability(t.sample.audio)
+            if len(self.stabilities) > 160:
+                self.stabilities.popitem(last=False)
+        t.stability = self.stabilities[key]
+        if t.stability is not None and t.stability < self.c.stability_cos:
+            t.blocked = "unstable_halves"
+            t.sample = None
+
+    def _context(self, turns):
+        # Require ASR coverage as well as PCM. Never cross a CHG or use the sixth
+        # transcript to revise the oldest round. Cache only immutable acoustic features.
+        c = self.c
+        for i, t in enumerate(turns):
+            if (
+                not c.future_ms
+                or t.blocked
+                or t.slot is None
+                or t.b - t.a >= 1000
+                or t.a < self.reset_at
+                or t.solo < 0.95
+                or t.overlap > 0.02
+            ):
+                continue
+            end = t.b + c.future_ms
+            covered = t.b
+            for u in turns[i + 1 :]:
+                if (
+                    not u.complete
+                    or u.change != "none"
+                    or u.slot != t.slot
+                    or u.a - covered > 100
+                    or u.blocked
+                ):
+                    break
+                covered = u.b
+                if covered >= end:
+                    break
+            if covered < end:
+                continue
+            start = max(t.a, end - 1520)
+            key = ("context", start, end, t.slot)
+            if key not in self.features:
+                p = self.activity.read(start // 10, (end + 9) // 10)
+                if p is None or runs(p, c) != [(0, len(p), t.slot)]:
+                    continue
+                wave = self.audio.read(start * 16, end * 16)
+                if wave is None or not np.any(wave) or end - start < c.min_query_ms:
+                    continue
+                self.features[key] = Sample(
+                    start, end, self.bank.embed(wave), wave.copy()
+                )
+                if len(self.features) > 160:
+                    self.features.popitem(last=False)
+            t.context = self.features[key]
+
+    def _references(self, sample):
+        # Imported/repaired profiles can contain a pending query. Mixed scales
+        # cannot be un-mixed, so fall back to independent source vectors.
+        for p in self.bank.profiles.values():
+            kept = tuple(z for z in p.samples if z.b <= sample.a or z.a >= sample.b)
+            if len(kept) == len(p.samples):
+                yield p
+                continue
+            refs = ((p.reg,) if p.reg else ()) + kept
+            if refs:
+                yield replace(p, samples=kept, scales=np.stack([z.vec for z in refs]))
+
+    def _supplement(self, t):
+        if t.context is None or t.proposed or t.matches:
+            return
+        ranked = sorted(
+            (score(t.context.vec, p, t.a, self.c) for p in self._references(t.context)),
+            key=lambda m: -m.score,
+        )
+        if not ranked or not ranked[0].good:
+            return
+        if len(ranked) > 1 and ranked[0].score - ranked[1].score < self.c.min_gap:
+            return
+        t.matches = ranked[:5]
+        t.evidence[ranked[0].name] = 0.8
+        t.prior_only = True
 
     def _turns(self):
         out = []
@@ -174,7 +268,13 @@ class Session:
                         )
                         t.slot = int(counts.argmax())
                         t.solo = float(counts[t.slot] / active)
-                        self._sample(t, [z for z in r if z[2] == t.slot])
+                        t.coverage, t.frame_margin = word_stats(
+                            ws, prob, t.slot, t.a // 10 * 10
+                        )
+                        if t.frame_margin < self.c.word_margin:
+                            t.blocked = "weak_word_margin"
+                        else:
+                            self._sample(t, [z for z in r if z[2] == t.slot])
                 out.append(t)
                 prev = t.slot
                 start = i
@@ -182,6 +282,7 @@ class Session:
                 u.complete for u in out[:offset]
             ):
                 result.cached = [replace(t) for t in out[offset:]]
+        self._context(out)
         return out
 
     def _verify(self, reference, s):
@@ -205,8 +306,12 @@ class Session:
         c = self.c
         if s is None:
             return
-        all_scores = [score(s.vec, r, t.a, c) for r in self.bank.profiles.values()]
+        refs = {p.name: p for p in self._references(s)}
+        all_scores = [score(s.vec, r, t.a, c) for r in refs.values()]
         t.raw_peak = max((m.peak for m in all_scores), default=-1.0)
+        if len(refs) < len(self.bank.profiles):
+            # Never create a duplicate identity solely because its evidence was excluded.
+            t.raw_peak = max(t.raw_peak, c.novel)
         # Include a strong anchor even if five isolated scale peaks mask it.
         for m in all_scores:
             if m.peak >= c.novel or m.trusted >= c.novel:
@@ -222,7 +327,7 @@ class Session:
             close or conflict or not best.good or best.state == "sleeping"
         ):
             for m in t.matches[:2]:
-                m.check = self._verify(self.bank.profiles[m.name].anchor, s)
+                m.check = self._verify(refs[m.name].anchor, s)
             t.matches.sort(
                 key=lambda m: (
                     -(m.score + (0.15 if m.check else -0.7 if m.check is False else 0))
@@ -244,22 +349,54 @@ class Session:
         c = self.c
         # Candidates are re-derived from immutable past + each current sample ONCE.
         pool = {k: list(v) for k, v in self.bank.pending.items()}
-        links = dict(self.bank.slots)
+        # A change on a reused slot cuts continuity even when voice is missing.
+        barriers = set()
+        last_slot = self.prev_slot
 
         previous = self.prev
         for idx, t in enumerate(turns):
+            if (
+                t.change in ("asr", "both") and t.slot == last_slot
+            ) or t.blocked == "unstable_halves":
+                barriers.add(idx)
+            last_slot = t.slot
+            t.bank_at_score = self.bank.version
             t.raw_peak = -1.0
             t.evidence = {UNK: 0.23}
-            if not t.complete or t.overlap > c.max_overlap or t.slot is None:
+            if t.blocked or not t.complete or t.slot is None:
                 previous = None
                 continue
             self._gallery(t, previous)
+            if t.overlap > c.max_overlap:
+                # Only a dominant, clean, independently verified run can label
+                # a partly overlapped span. No transition-based imputation or writes.
+                if (
+                    t.solo < 0.70
+                    or not t.sample
+                    or t.sample.ms < c.min_write_ms
+                    or not t.matches
+                    or not t.matches[0].good
+                    or t.matches[0].score < 0.70
+                    or (
+                        len(t.matches) > 1
+                        and t.matches[0].score - t.matches[1].score < c.min_gap
+                    )
+                ):
+                    t.evidence = {UNK: 1.0}
+                else:
+                    t.evidence = {UNK: 0.23, t.matches[0].name: 0.85}
+                    t.prior_only = True
+                t.proposed = None
+                previous = None
+                continue
+            self._supplement(t)
             s = t.sample
             # Short chunks may form one continuous solo run, without crossing a change.
             adjacent = any(
                 0 <= j < len(turns)
                 and turns[j].slot == t.slot
                 and turns[j].sample
+                and turns[j].overlap <= 0.02
                 and turns[max(j, idx)].change == "none"
                 and turns[max(j, idx)].a - turns[min(j, idx)].b <= 150
                 and s is not None
@@ -297,9 +434,15 @@ class Session:
                 previous = None
 
         # Use future confirmed or provisional exemplars to repair short/reappearing turns.
-        for t in turns:
+        for idx, t in enumerate(turns):
             s = t.sample
-            if not t.complete or t.slot is None or t.overlap > c.max_overlap:
+            if (
+                t.blocked
+                or t.prior_only
+                or not t.complete
+                or t.slot is None
+                or t.overlap > c.max_overlap
+            ):
                 continue
             if s and t.solo >= 0.75:
                 for key, items in pool.items():
@@ -314,18 +457,30 @@ class Session:
                     if sims and np.median(sims) >= 0.48:
                         t.evidence[key] = min(0.85, float(np.median(sims)))
             candidates = []
-            if t.slot in links:
-                name, end = links[t.slot]
-                if 0 <= t.a - end <= c.slot_prior_ms:
-                    candidates.append((t.a - end, name))
-            for u in turns:
+            if t.a >= self.reset_at and not any(
+                j <= idx and turns[j].slot == t.slot for j in barriers
+            ):
+                prior = self.history.lookup(t.slot, t.a)
+                if prior and prior[1] in self.bank.profiles:
+                    candidates.append(prior)
+            for j, u in enumerate(turns):
                 if u is t or u.slot != t.slot or not u.proposed:
+                    continue
+                if (
+                    u.a < self.reset_at
+                    or t.a < self.reset_at
+                    or any(
+                        min(idx, j) < k <= max(idx, j) and turns[k].slot == t.slot
+                        for k in barriers
+                    )
+                ):
                     continue
                 diff = max(u.a - t.b, t.a - u.b, 0)
                 if diff <= c.slot_prior_ms:
                     candidates.append((diff, u.proposed))
             if candidates:
                 nearest, name = min(candidates)
+                t.prior, t.prior_age = name, nearest
                 if not s and any(
                     v != name and d <= nearest + 200 for d, v in candidates
                 ):
@@ -338,6 +493,7 @@ class Session:
                     or (s.ms < 800 and not t.matches and t.proposed is None)
                     or (name == t.proposed and name in t.evidence)
                 ):
+                    t.prior_only = t.proposed != name
                     t.evidence[name] = max(
                         t.evidence.get(name, 0), 0.67 if not s else 0.49
                     )
@@ -483,7 +639,32 @@ class Session:
                     not old.samples or s.a - max(z.b for z in old.samples) >= 3000
                 ):
                     bank.rebuild(k, (*old.samples, s), t.b)
-            if t.label in bank.profiles and t.gap > 0.35 and t.proposed == k:
+            if t.a >= self.reset_at:
+                if t.blocked == "unstable_halves" and t.slot is not None:
+                    self.history.votes[t.slot].clear()
+                    bank.slots.pop(t.slot, None)
+                if (
+                    t.change in ("asr", "both")
+                    and self.prev_slot == t.slot
+                    and t.slot is not None
+                ):
+                    self.history.votes[t.slot].clear()
+                    bank.slots.pop(t.slot, None)
+                if t.overlap:
+                    frames = self.activity.read(t.a // 10, (t.b + 9) // 10)
+                    if frames is not None:
+                        self.history.overlap(frames, t.a // 10 * 10)
+            if (
+                t.label in bank.profiles
+                and t.gap > 0.35
+                and t.proposed == k
+                and t.a >= self.reset_at
+                and s
+                and s.ms >= c.min_fragment_ms
+                and t.solo >= 0.95
+                and t.overlap <= 0.02
+            ):
+                self.history.observe(t.slot, t.label, t.b)
                 p = bank.profiles[t.label]
                 if t.b > p.updated:
                     bank.profiles[t.label] = replace(p, updated=t.b)
@@ -502,13 +683,15 @@ class Session:
             state = (
                 "missing"
                 if not t.complete
-                else "overlap"
-                if t.overlap > self.c.max_overlap
-                else "uncertain"
-                if t.label == UNK
-                else "candidate"
-                if t.label.startswith("~")
-                else "assigned"
+                else (
+                    "overlap"
+                    if t.overlap > self.c.max_overlap
+                    else (
+                        "uncertain"
+                        if t.label == UNK
+                        else "candidate" if t.label.startswith("~") else "assigned"
+                    )
+                )
             )
             span = {
                 "first": t.index,
@@ -529,7 +712,33 @@ class Session:
                         gap=t.gap,
                         solo=t.solo,
                         overlap=t.overlap,
-                        bank_version=self.bank.version,
+                        bank_version=t.bank_at_score,
+                        bank_after=self.bank.version,
+                        frame_mean=t.coverage,
+                        query_ms=t.sample.ms if t.sample else 0,
+                        raw_peak=t.raw_peak,
+                        rank=next(
+                            (
+                                i + 1
+                                for i, m in enumerate(t.matches)
+                                if m.name == t.label
+                            ),
+                            None,
+                        ),
+                        margin=(
+                            t.matches[0].score - t.matches[1].score
+                            if len(t.matches) >= 2
+                            else None
+                        ),
+                        fmargin=t.frame_margin,
+                        stability=t.stability,
+                        blocked=t.blocked,
+                        context_ms=t.context.ms if t.context else 0,
+                        prior=t.prior,
+                        prior_age_ms=t.prior_age,
+                        read_only=t.prior_only,
+                        proposed=t.proposed,
+                        evidence=dict(t.evidence),
                         scores=[m.report() for m in t.matches],
                         final=final,
                     )
@@ -610,8 +819,10 @@ class Session:
             events += self._pop()
         self.closed = True
         self.features.clear()
+        self.stabilities.clear()
         self.checks.clear()
         self.reserved.clear()
+        self.history = SlotHistory(self.c)
         self.audio.data.fill(0)
         self.activity.data.fill(0)
         self.bank = Bank(self.bank.encoder, self.c)

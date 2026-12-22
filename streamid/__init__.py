@@ -1,3 +1,4 @@
+from .revisions import LabelLedger
 from .bank import Config
 from .live import Meeting
 from .models import Nemotron, ResNet34LM, bidirectional
@@ -6,6 +7,7 @@ from .session import Session, Word
 
 __all__ = [
     "Clip",
+    "LabelLedger",
     "Config",
     "Meeting",
     "Nemotron",

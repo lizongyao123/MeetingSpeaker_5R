@@ -26,6 +26,15 @@ class Turn:
     rid: int = 0
     index: int = 0
     raw_peak: float = -1.0
+    coverage: float = 0.0
+    frame_margin: float = 0.0
+    stability: float | None = None
+    context: object = None
+    prior: str | None = None
+    prior_age: int | None = None
+    prior_only: bool = False
+    blocked: str | None = None
+    bank_at_score: int = 0
 
     @property
     def a(self):
@@ -112,6 +121,7 @@ def boundaries(words, p, base_ms, c, prev_slot=None):
         for a, b, k in runs(p, c)
         if (b - a) * 10 >= c.min_switch_ms
     ]
+    # Detect brief, confident words missed by the minimum run duration.
     edges = {}
     if stable and prev_slot is not None and stable[0][2] != prev_slot:
         edges[0] = True
@@ -130,9 +140,26 @@ def boundaries(words, p, base_ms, c, prev_slot=None):
         i = min(opts, key=lambda j: (distance(j) - (60 if words[j].change else 0), j))
         edges[i] = True
         pos = i + 1
+    last = prev_slot
+    for j, word in enumerate(words):
+        a = (word.start_ms - base_ms) // 10
+        b = (word.end_ms - base_ms + 9) // 10
+        if b > len(p) or word.end_ms - word.start_ms < 80:
+            last = None
+            continue
+        value = p[a:b].mean(0)
+        k = int(value.argmax())
+        if value[k] < 0.8 or np.partition(value, -2)[-2] > c.other:
+            last = None
+            continue
+        if last is not None and k != last:
+            edges[j] = True
+        last = k
     return [
-        ("both" if w.change else "acoustic")
-        if j in edges
-        else ("asr" if w.change else "none")
+        (
+            ("both" if w.change else "acoustic")
+            if j in edges
+            else ("asr" if w.change else "none")
+        )
         for j, w in enumerate(words)
     ]
