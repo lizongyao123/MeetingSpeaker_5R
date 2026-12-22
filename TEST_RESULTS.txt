@@ -1,0 +1,3 @@
+CPU, Python 3.12.16, Transformers 5.27.1, torch 2.16.0+cpu, torchaudio 2.11.1+cpu
+Synthetic tests only. No pretrained weights. TorchScript legacy path emits deprecation warnings.
+27 passed, 4 warnings in 13.90s

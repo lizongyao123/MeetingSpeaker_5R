@@ -1,0 +1,618 @@
+"""One ordered actor per meeting. Media clock is ms from the original PCM, end exclusive."""
+
+import itertools
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from .bank import Bank, Config, Sample, score
+from .decoder import UNK, Turn, boundaries, decode, runs
+from .models import pcm
+
+
+@dataclass(frozen=True)
+class Word:
+    text: str
+    start_ms: int
+    end_ms: int
+    change: bool = False
+
+    def __post_init__(self):
+        if (
+            not self.text
+            or not isinstance(self.text, str)
+            or type(self.change) != bool
+            or type(self.start_ms) != int
+            or type(self.end_ms) != int
+            or not 0 <= self.start_ms < self.end_ms
+        ):
+            raise ValueError("bad ASR word; attach punctuation to a timed word")
+
+
+@dataclass
+class Result:
+    rid: int
+    words: list
+    version: int = 0
+    last: object = None
+    cached: object = None
+
+
+class Ring:
+    def __init__(self, n, width=None):
+        self.data = np.zeros((n,) if not width else (n, width), np.float32)
+        self.end = 0
+
+    def append(self, a):
+        size = len(self.data)
+        if len(a) > size:
+            raise ValueError("push smaller media blocks")
+        start = self.end % size
+        n = min(len(a), size - start)
+        self.data[start : start + n] = a[:n]
+        if n < len(a):
+            self.data[: len(a) - n] = a[n:]
+        self.end += len(a)
+
+    def read(self, a, b):
+        if a < max(0, self.end - len(self.data)) or b > self.end or a >= b:
+            return None
+        i = a % len(self.data)
+        n = b - a
+        if i + n <= len(self.data):
+            return self.data[i : i + n]
+        return np.concatenate((self.data[i:], self.data[: i + n - len(self.data)]))
+
+
+class Session:
+    """Serialize all methods for one session. Submit only nonduplicated, original-time inputs."""
+
+    def __init__(self, encode, compare=None, config=None, audit=None):
+        self.c = config or Config()
+        self.bank = Bank(encode, self.c)
+        self.compare = compare
+        self.audit = audit
+        self.audio = Ring(16000 * self.c.buffer_s)
+        self.activity = Ring(100 * self.c.buffer_s, 8)
+        self.last_id = -1
+        self.last_ms = 0
+        self.prev = None
+        self.prev_candidate = None
+        self.prev_slot = None
+        self.queue = []
+        self.features = OrderedDict()
+        self.checks = OrderedDict()
+        self.closed = False
+        self.reserved = {}
+
+    def _open(self):
+        if self.closed:
+            raise RuntimeError("session is closed")
+
+    def push_audio(self, x, start_sample=None):
+        self._open()
+        if start_sample is not None and start_sample != self.audio.end:
+            raise ValueError("PCM gap or replay")
+        self.audio.append(pcm(x))
+
+    def push_activity(self, probs, start_frame=None):
+        self._open()
+        if start_frame is not None and start_frame != self.activity.end:
+            raise ValueError("activity gap or replay")
+        p = np.asarray(probs, dtype=np.float32)
+        if p.ndim != 2 or p.shape[1] != 8 or not np.all((0 <= p) & (p <= 1)):
+            raise ValueError("expected probabilities [T,8]")
+        self.activity.append(p)
+
+    def _sample(self, t, solo_runs):
+        if t.overlap > self.c.max_overlap or not solo_runs:
+            return
+        a, b, _k = max(solo_runs, key=lambda r: r[1] - r[0])
+        x = max(t.a, (t.a // 10 + a) * 10)
+        y = min(t.b, (t.a // 10 + b) * 10)
+        guard = min(120, (y - x) // 10)
+        x += guard
+        y -= guard
+        if y - x < self.c.min_query_ms:
+            return
+        y = min(y, x + 4000)
+        key = (x, y)
+        if key not in self.features:
+            wave = self.audio.read(x * 16, y * 16)
+            if wave is None or not np.any(wave):
+                return
+            self.features[key] = Sample(
+                x, y, self.bank.embed(wave), wave.copy(), t.solo
+            )
+            if len(self.features) > 160:
+                self.features.popitem(last=False)
+        t.sample = self.features[key]
+
+    def _turns(self):
+        out = []
+        prev = self.prev_slot
+        for result in self.queue:
+            if result.cached is not None:
+                out.extend(replace(t, matches=[], evidence={}) for t in result.cached)
+                prev = out[-1].slot
+                continue
+            offset = len(out)
+            words = result.words
+            a = words[0].start_ms // 10
+            b = (words[-1].end_ms + 9) // 10
+            p = self.activity.read(a, min(b, self.activity.end))
+            kinds = boundaries(
+                words, p if p is not None else np.empty((0, 8)), a * 10, self.c, prev
+            )
+            start = 0
+            for i in range(1, len(words) + 1):
+                if (
+                    i < len(words)
+                    and kinds[i] == "none"
+                    and words[i].start_ms - words[i - 1].end_ms < 500
+                    and words[i].end_ms - words[start].start_ms <= 3000
+                ):
+                    continue
+                ws = words[start:i]
+                t = Turn(ws, None, 0.0, 0.0, kinds[start])
+                t.rid = result.rid
+                t.index = start
+                prob = self.activity.read(t.a // 10, (t.b + 9) // 10)
+                if prob is not None and t.b * 16 <= self.audio.end:
+                    t.complete = True
+                    active = max(1, int((prob.max(1) >= self.c.activity).sum()))
+                    t.overlap = float(
+                        ((prob >= self.c.activity).sum(1) > 1).sum() / active
+                    )
+                    r = runs(prob, self.c)
+                    if r:
+                        counts = np.bincount(
+                            [k for _, _, k in r],
+                            weights=[y - x for x, y, _ in r],
+                            minlength=8,
+                        )
+                        t.slot = int(counts.argmax())
+                        t.solo = float(counts[t.slot] / active)
+                        self._sample(t, [z for z in r if z[2] == t.slot])
+                out.append(t)
+                prev = t.slot
+                start = i
+            if all(t.complete for t in out[offset:]) and all(
+                u.complete for u in out[:offset]
+            ):
+                result.cached = [replace(t) for t in out[offset:]]
+        return out
+
+    def _verify(self, reference, s):
+        if self.compare is None:
+            return None
+        key = (reference, s)
+        if key not in self.checks:
+            if self.budget <= 0:
+                return None
+            self.budget -= 1
+            flag = self.compare(reference.audio.copy(), s.audio.copy())
+            if flag is not None and type(flag) not in (bool, np.bool_):
+                raise TypeError("compare must return bool or None")
+            self.checks[key] = None if flag is None else bool(flag)
+            if len(self.checks) > 64:
+                self.checks.popitem(last=False)
+        return self.checks[key]
+
+    def _gallery(self, t, previous):
+        s = t.sample
+        c = self.c
+        if s is None:
+            return
+        all_scores = [score(s.vec, r, t.a, c) for r in self.bank.profiles.values()]
+        t.raw_peak = max((m.peak for m in all_scores), default=-1.0)
+        # Include a strong anchor even if five isolated scale peaks mask it.
+        for m in all_scores:
+            if m.peak >= c.novel or m.trusted >= c.novel:
+                t.matches.append(m)
+        t.matches.sort(key=lambda m: -m.score)
+        t.matches = t.matches[:5]
+        if not t.matches:
+            return
+        best = t.matches[0]
+        close = len(t.matches) > 1 and best.score - t.matches[1].score < c.min_gap
+        conflict = t.change in ("asr", "both") and best.name == previous
+        if s.ms >= c.min_fragment_ms and (
+            close or conflict or not best.good or best.state == "sleeping"
+        ):
+            for m in t.matches[:2]:
+                m.check = self._verify(self.bank.profiles[m.name].anchor, s)
+            t.matches.sort(
+                key=lambda m: (
+                    -(m.score + (0.15 if m.check else -0.7 if m.check is False else 0))
+                )
+            )
+        for m in t.matches:
+            if m.check is False:
+                continue
+            evidence = max(0.03, min(0.99, 0.50 + 2.25 * (m.score - m.threshold)))
+            if not m.good:
+                continue
+            if m.good and m.check is True:
+                evidence = max(evidence, 0.90)
+            t.evidence[m.name] = evidence
+        if t.matches[0].good:
+            t.proposed = t.matches[0].name
+
+    def _joint(self, turns):
+        c = self.c
+        # Candidates are re-derived from immutable past + each current sample ONCE.
+        pool = {k: list(v) for k, v in self.bank.pending.items()}
+        links = dict(self.bank.slots)
+
+        previous = self.prev
+        for idx, t in enumerate(turns):
+            t.raw_peak = -1.0
+            t.evidence = {UNK: 0.23}
+            if not t.complete or t.overlap > c.max_overlap or t.slot is None:
+                previous = None
+                continue
+            self._gallery(t, previous)
+            s = t.sample
+            # Short chunks may form one continuous solo run, without crossing a change.
+            adjacent = any(
+                0 <= j < len(turns)
+                and turns[j].slot == t.slot
+                and turns[j].sample
+                and turns[max(j, idx)].change == "none"
+                and turns[max(j, idx)].a - turns[min(j, idx)].b <= 150
+                and s is not None
+                and s.vec @ turns[j].sample.vec >= 0.60
+                for j in (idx - 1, idx + 1)
+            )
+            if (
+                s
+                and not t.proposed
+                and t.raw_peak < c.novel
+                and not t.matches
+                and t.solo >= 0.93
+                and t.overlap <= 0.02
+                and (s.ms >= c.min_fragment_ms or adjacent)
+            ):
+                # One provisional handle per first observation. Never pool through explicit changes.
+                choices = []
+                for key, items in pool.items():
+                    if (
+                        key == previous or key == self.prev_candidate and idx == 0
+                    ) and t.change in ("asr", "both"):
+                        continue
+                    if t.a - items[-1].b > c.candidate_ttl_ms:
+                        continue
+                    sim = [float(s.vec @ z.vec) for z in items]
+                    if min(sim) > 0.44 and np.median(sim) >= 0.56:
+                        choices.append((np.mean(sim), key))
+                name = max(choices)[1] if choices else f"~{t.rid}.{t.index}"
+                pool.setdefault(name, []).append(s)
+                t.proposed = name
+                t.evidence[name] = 0.90
+            if t.proposed:
+                previous = t.proposed
+            else:
+                previous = None
+
+        # Use future confirmed or provisional exemplars to repair short/reappearing turns.
+        for t in turns:
+            s = t.sample
+            if not t.complete or t.slot is None or t.overlap > c.max_overlap:
+                continue
+            if s and t.solo >= 0.75:
+                for key, items in pool.items():
+                    if key == t.proposed:
+                        continue
+                    sims = [
+                        float(s.vec @ v.vec)
+                        for v in items
+                        if v is not s
+                        and max(v.a - s.b, s.a - v.b) <= c.candidate_ttl_ms
+                    ]
+                    if sims and np.median(sims) >= 0.48:
+                        t.evidence[key] = min(0.85, float(np.median(sims)))
+            candidates = []
+            if t.slot in links:
+                name, end = links[t.slot]
+                if 0 <= t.a - end <= c.slot_prior_ms:
+                    candidates.append((t.a - end, name))
+            for u in turns:
+                if u is t or u.slot != t.slot or not u.proposed:
+                    continue
+                diff = max(u.a - t.b, t.a - u.b, 0)
+                if diff <= c.slot_prior_ms:
+                    candidates.append((diff, u.proposed))
+            if candidates:
+                nearest, name = min(candidates)
+                if not s and any(
+                    v != name and d <= nearest + 200 for d, v in candidates
+                ):
+                    continue
+                contradicted = any(
+                    m.name == name and m.check is False for m in t.matches
+                )
+                if not contradicted and (
+                    not s
+                    or (s.ms < 800 and not t.matches and t.proposed is None)
+                    or (name == t.proposed and name in t.evidence)
+                ):
+                    t.evidence[name] = max(
+                        t.evidence.get(name, 0), 0.67 if not s else 0.49
+                    )
+            # Missing evidence must stay unknown, especially for actual overlap.
+            if t.matches and (
+                not t.matches[0].good
+                or (
+                    len(t.matches) > 1
+                    and t.matches[1].check is not False
+                    and t.matches[0].score - t.matches[1].score < c.min_gap
+                    and (not t.matches[0].check or t.matches[1].check)
+                )
+            ):
+                t.evidence[UNK] = 0.46
+                if (
+                    len(t.matches) > 1
+                    and t.matches[0].good
+                    and t.matches[1].good
+                    and (not t.matches[0].check or t.matches[1].check)
+                    and t.matches[1].check is not False
+                    and t.matches[0].score - t.matches[1].score < c.min_gap
+                ):
+                    # Two credible identities within the margin require evidence beyond continuity.
+                    t.evidence = {UNK: 1.0}
+        last = next((k for k, v in self.reserved.items() if v == self.prev), self.prev)
+        decode(turns, last, c)
+
+    def _promotable(self, items):
+        if sum(s.ms for s in items) < self.c.min_enroll_ms:
+            return False
+        a = items[0]
+        if len(items) == 1:
+            # An uninterrupted long turn needs two mutually compatible disjoint halves.
+            mid = len(a.audio) // 2
+            if (
+                float(self.bank.embed(a.audio[:mid]) @ self.bank.embed(a.audio[mid:]))
+                < self.c.active
+            ):
+                return False
+        elif any(y.a < x.b for x, y in itertools.pairwise(items)):
+            return False
+        q = np.mean([s.vec for s in items], axis=0)
+        q = q / max(1e-6, np.linalg.norm(q))
+        if self.bank.profiles:
+            ranked = sorted(
+                self.bank.profiles.values(), key=lambda p: -float(p.anchor.vec @ q)
+            )
+            if max(float(np.max(p.scales @ q)) for p in ranked) >= self.c.novel:
+                return False
+            if self.compare:
+                flag = self._verify(ranked[0].anchor, max(items, key=lambda z: z.ms))
+                if flag is not False:
+                    return False
+        return True
+
+    def _freeze(self, first, turns):
+        # Future audio can confirm an ID. Only frozen samples enter persistent banks.
+        bank = self.bank
+        c = self.c
+        # Evaluate each cluster once per frozen round. Each sample belongs to exactly
+        # one round. A reservation names a future cluster but stores no draft PCM.
+        remap = {}
+        considered = set()
+        for t in turns:
+            if t.rid != first.rid:
+                break
+            k = t.label
+            s = t.sample
+            if k.startswith("~"):
+                if k not in considered:
+                    considered.add(k)
+                    contributors = [
+                        u
+                        for u in turns
+                        if u.label == k
+                        and u.proposed == k
+                        and u.gap > 0.35
+                        and u.sample
+                    ]
+                    past = list(bank.pending.get(k, []))
+                    committed = past + [
+                        u.sample for u in contributors if u.rid == first.rid
+                    ]
+                    proofs = past + [u.sample for u in contributors]
+                    linked = any(
+                        u.slot == t.slot
+                        and u.change == "none"
+                        and 0 <= u.a - t.b <= 150
+                        for u in contributors
+                    )
+                    if (
+                        (committed or linked)
+                        and self._promotable(proofs)
+                        and (
+                            sum(x.ms for x in committed) < c.min_enroll_ms
+                            or self._promotable(committed)
+                        )
+                    ):
+                        if k not in self.reserved:
+                            self.reserved[k] = bank.allocate()
+                        name = self.reserved[k]
+                        if sum(x.ms for x in committed) >= c.min_enroll_ms:
+                            if bank.rebuild(name, committed, t.b):
+                                remap[k] = name
+                                bank.pending.pop(k, None)
+                                self.reserved.pop(k, None)
+                        else:
+                            remap[k] = name
+                    if committed and remap.get(k) not in bank.profiles:
+                        bank.pending[k] = committed[-8:]
+                t.label = remap.get(k, UNK)
+            elif (
+                k in bank.profiles
+                and s
+                and t.proposed == k
+                and t.matches
+                and t.gap > 0.50
+                and t.solo >= 0.97
+                and t.overlap <= 0.02
+                and s.ms >= c.min_fragment_ms
+            ):
+                top = t.matches[0]
+                clean = (
+                    top.good
+                    and top.state != "suspect"
+                    and top.trusted >= 0.56
+                    and top.score >= 0.56
+                    and (
+                        len(t.matches) == 1
+                        or top.score - t.matches[1].score >= c.min_gap
+                    )
+                )
+                old = bank.profiles[k]
+                # 1 s ASR chunks otherwise never reach the long-turn write threshold.
+                if s.ms < c.min_write_ms:
+                    clean = (
+                        clean
+                        and top.trusted >= 0.68
+                        and top.score >= 0.65
+                        and s.quality >= 0.99
+                    )
+                if clean and (
+                    not old.samples or s.a - max(z.b for z in old.samples) >= 3000
+                ):
+                    bank.rebuild(k, (*old.samples, s), t.b)
+            if t.label in bank.profiles and t.gap > 0.35 and t.proposed == k:
+                p = bank.profiles[t.label]
+                if t.b > p.updated:
+                    bank.profiles[t.label] = replace(p, updated=t.b)
+                bank.slots[t.slot] = (t.label, t.b)
+            self.prev, self.prev_slot = t.label, t.slot
+            self.prev_candidate = k if k.startswith("~") else None
+        bank.expire(first.words[-1].end_ms)
+        live = set(bank.pending) | {u.proposed for u in turns if u.rid != first.rid}
+        self.reserved = {k: v for k, v in self.reserved.items() if k in live}
+
+    def _emit(self, r, turns, final):
+        spans = []
+        for t in turns:
+            if t.rid != r.rid:
+                continue
+            state = (
+                "missing"
+                if not t.complete
+                else "overlap"
+                if t.overlap > self.c.max_overlap
+                else "uncertain"
+                if t.label == UNK
+                else "candidate"
+                if t.label.startswith("~")
+                else "assigned"
+            )
+            span = {
+                "first": t.index,
+                "stop": t.index + len(t.words),
+                "speaker": t.label,
+                "status": state,
+                "start_ms": t.a,
+                "end_ms": t.b,
+                "text": "".join(w.text for w in t.words),
+            }
+            if self.audit:
+                self.audit(
+                    dict(
+                        round_id=r.rid,
+                        **span,
+                        change=t.change,
+                        slot=t.slot,
+                        gap=t.gap,
+                        solo=t.solo,
+                        overlap=t.overlap,
+                        bank_version=self.bank.version,
+                        scores=[m.report() for m in t.matches],
+                        final=final,
+                    )
+                )
+            if spans and (
+                spans[-1]["speaker"] == t.label != UNK
+                and spans[-1]["status"] == state
+                and t.change == "none"
+                and t.a - spans[-1]["end_ms"] < 500
+            ):
+                spans[-1].update(
+                    stop=span["stop"], end_ms=t.b, text=spans[-1]["text"] + span["text"]
+                )
+            else:
+                spans.append(span)
+        if spans == r.last and not final:
+            return []
+        r.last = spans
+        r.version += 1
+        return [
+            {
+                "round_id": r.rid,
+                "revision": r.version,
+                "final": final,
+                "segments": [s.copy() for s in spans],
+            }
+        ]
+
+    def _refresh(self):
+        if not self.queue:
+            return []
+        turns = self._turns()
+        self._joint(turns)
+        return [e for r in self.queue for e in self._emit(r, turns, False)]
+
+    def refresh(self):
+        self._open()
+        self.budget = self.c.max_checks
+        return self._refresh()
+
+    def _pop(self):
+        turns = self._turns()
+        self._joint(turns)
+        r = self.queue[0]
+        self._freeze(r, turns)
+        self.queue.pop(0)
+        return self._emit(r, turns, True)
+
+    def submit(self, round_id, words):
+        self._open()
+        self.budget = self.c.max_checks
+        if type(round_id) != int or round_id <= self.last_id:
+            raise ValueError("round_id must increase")
+        ws = [w if isinstance(w, Word) else Word(**w) for w in words]
+        end = self.last_ms
+        for w in ws:
+            if w.start_ms < end:
+                raise ValueError(
+                    "require monotonic non-overlapping ASR words on one stream"
+                )
+            end = w.end_ms
+        if not ws:
+            events = self.refresh()
+        else:
+            # Strict: freeze the oldest before showing or using the sixth transcript.
+            events = self._pop() if len(self.queue) == self.c.rounds else []
+            self.queue.append(Result(round_id, ws))
+            events += self._refresh()
+        self.last_id = round_id
+        self.last_ms = end
+        return events
+
+    def finish(self):
+        self._open()
+        events = []
+        while self.queue:
+            self.budget = self.c.max_checks
+            events += self._pop()
+        self.closed = True
+        self.features.clear()
+        self.checks.clear()
+        self.reserved.clear()
+        self.audio.data.fill(0)
+        self.activity.data.fill(0)
+        self.bank = Bank(self.bank.encoder, self.c)
+        return events

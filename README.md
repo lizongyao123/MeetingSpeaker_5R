@@ -1,2 +1,23 @@
-# MeetingSpeaker_5R
-长时会议流式说话人识别，支持最近五轮 ASR 结果修正、声纹提纯和 AliMeeting 会话尾改判评测。
+# MeetingSpeaker 5R
+
+用于长时会议的流式说话人识别系统。融合 ASR 字词时间戳、换人标记、Nemotron-3 分轨活动和 ResNet34-LM 声纹。最近五轮非空 ASR 结果可修订，冻结后的高质量语音用于维护会内声纹库。
+
+[完整设计文档与接入示例](docs/MeetingSpeaker_Design_ZH.md) · [参数配置](speaker_rec.yaml) · [模型适配示例](examples/private_backend.py) · [测试说明](TEST_RESULTS.txt)
+
+## 本地自检
+
+推荐 Python 3.12。模拟回放无需下载模型。
+
+```bash
+python -m pip install -e ".[test]"
+python -m examples.demo
+python -m streamid.evaluate demo_out/reference.json demo_out/events.jsonl
+python -m pytest -q
+```
+
+## 真实会议接入
+
+- 在独立环境安装与目标硬件匹配的 PyTorch 和 torchaudio，再安装 `python -m pip install -e ".[models,test]"` 所需依赖。
+- 从 [Meeting](streamid/live.py) 接入实时 PCM 和 ASR 回调。每场会议使用独立实例。已运行分轨服务时可直接向 [Session](streamid/session.py) 送入活动概率。
+- 使用 [回放工具](streamid/replay.py) 比较固定字词序列的身份归属。使用 [历史声纹提纯工具](streamid/purify.py) 前，先确认目标锚点和原始时间轴。
+- 模型权重、私有判同函数和真实会议录音均需自行提供。自动化测试验证功能逻辑与接口，真实识别质量需用现场数据标定。

@@ -1,0 +1,138 @@
+"""Joint inference on atomic text spans. Costs are potentials, not calibrated posteriors."""
+
+import itertools
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+UNK = "UNKNOWN"
+
+
+@dataclass
+class Turn:
+    words: list
+    slot: int | None
+    solo: float
+    overlap: float
+    change: str
+    sample: object = None
+    complete: bool = False
+    matches: list = field(default_factory=list)
+    evidence: dict = field(default_factory=dict)
+    label: str = UNK
+    gap: float = 0.0
+    proposed: str | None = None
+    rid: int = 0
+    index: int = 0
+    raw_peak: float = -1.0
+
+    @property
+    def a(self):
+        return self.words[0].start_ms
+
+    @property
+    def b(self):
+        return self.words[-1].end_ms
+
+
+def transition(prev, cur, turn, c):
+    if not prev or prev == UNK or cur == UNK:
+        return 0.0
+    kind = turn.change
+    p = getattr(c, "p_" + kind)
+    # A missing CHG is weak evidence. Avoid forcing UNKNOWN on an independently
+    # strong match. An explicit false alarm requires much stronger counterevidence.
+    if kind == "none" and cur != prev and turn.evidence[cur] >= 0.85:
+        p = 0.40
+    elif kind == "asr" and cur == prev and turn.matches:
+        m = turn.matches[0]
+        if (
+            m.name == cur
+            and m.good
+            and m.trusted >= 0.80
+            and m.score >= 0.80
+            and turn.solo >= 0.95
+        ):
+            p = 0.65
+    # Center potentials at the preferred transition so unknowns cannot win by avoiding a penalty.
+    return c.transition_scale * math.log((1 - p if prev == cur else p) / max(p, 1 - p))
+
+
+def decode(turns, last, c):
+    """Max-product, with max-marginal gaps from a backward pass."""
+    f = []
+    back = []
+    for i, t in enumerate(turns):
+        prev = f[-1] if i else {last: 0.0}
+        row = {}
+        links = {}
+        for k, v in t.evidence.items():
+            b = max(prev, key=lambda j: prev[j] + transition(j, k, t, c))
+            row[k] = prev[b] + transition(b, k, t, c) + math.log(max(1e-7, v))
+            links[k] = b
+        f.append(row)
+        back.append(links)
+    k = max(f[-1], key=f[-1].get)
+    suffix = {j: 0.0 for j in f[-1]}
+    for i in reversed(range(len(turns))):
+        t = turns[i]
+        t.label = k
+        scores = sorted((f[i][j] + suffix[j] for j in f[i]), reverse=True)
+        t.gap = float(scores[0] - scores[1]) if len(scores) > 1 else 0.0
+        k = back[i][k]
+        if i:
+            suffix = {
+                j: max(
+                    math.log(max(t.evidence[next_id], 1e-7))
+                    + transition(j, next_id, t, c)
+                    + suffix[next_id]
+                    for next_id in suffix
+                )
+                for j in f[i - 1]
+            }
+
+
+def runs(p, c):
+    """Stable solo runs in a [T,8] activity tensor. No argmax on silence."""
+    hi = p.argmax(1)
+    active = np.where((p.max(1) >= c.activity) & ((p > c.other).sum(1) == 1), hi, -1)
+    breaks = np.r_[0, 1 + np.flatnonzero(np.diff(active)), len(active)]
+    return [
+        (int(a), int(b), int(active[a]))
+        for a, b in itertools.pairwise(breaks)
+        if b > a and active[a] >= 0
+    ]
+
+
+def boundaries(words, p, base_ms, c, prev_slot=None):
+    # Distinct acoustic changes snap to at most one word boundary, in chronological order.
+    stable = [
+        (base_ms + a * 10, base_ms + b * 10, k)
+        for a, b, k in runs(p, c)
+        if (b - a) * 10 >= c.min_switch_ms
+    ]
+    edges = {}
+    if stable and prev_slot is not None and stable[0][2] != prev_slot:
+        edges[0] = True
+    pos = 1
+    for left, right in itertools.pairwise(stable):
+        if left[2] == right[2]:
+            continue
+        center = (left[1] + right[0]) / 2
+
+        def distance(i, center=center):
+            return max(0, words[i - 1].end_ms - center, center - words[i].start_ms)
+
+        opts = [i for i in range(pos, len(words)) if distance(i) <= c.boundary_ms]
+        if not opts:
+            continue
+        i = min(opts, key=lambda j: (distance(j) - (60 if words[j].change else 0), j))
+        edges[i] = True
+        pos = i + 1
+    return [
+        ("both" if w.change else "acoustic")
+        if j in edges
+        else ("asr" if w.change else "none")
+        for j, w in enumerate(words)
+    ]
