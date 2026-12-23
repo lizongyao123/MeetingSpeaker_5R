@@ -29,7 +29,12 @@ def read_events(path):
             yield record
 
 
-def replay(audio, asr, diarizer, session):
+def replay(audio, asr, diarizer, session, *, rolling=None):
+    def observe(events):
+        if rolling is not None:
+            rolling.observe(events)
+        return events
+
     with wave.open(str(audio), "rb") as w:
         if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (16000, 1, 2):
             raise ValueError("WAV must be 16kHz mono PCM16")
@@ -45,14 +50,25 @@ def replay(audio, asr, diarizer, session):
                 if len(x) != n:
                     raise EOFError("truncated PCM")
                 session.push_audio(x, start)
+                if rolling is not None:
+                    # Split only the review input, preserving baseline packet boundaries.
+                    boundary = rolling.next_ms * 16
+                    if start < boundary < start + n:
+                        rolling.push_audio(x[: boundary - start], start)
+                        rolling.tick()
+                        rolling.push_audio(x[boundary - start :], boundary)
+                    else:
+                        rolling.push_audio(x, start)
                 p = diarizer.push(x)
                 if len(p):
                     session.push_activity(p)
                     yield from session.refresh()
                 start += n
             while ev and ev["arrival_ms"] * 16 <= start:
-                yield from session.submit(ev["round_id"], ev["words"])
+                yield from observe(session.submit(ev["round_id"], ev["words"]))
                 ev = next(events, None)
+            if rolling is not None and start < w.getnframes():
+                rolling.tick()
         tail = diarizer.push([], last=True)
         session.push_activity(tail)
         if abs(session.activity.end * 160 - start) > 160:
@@ -62,9 +78,11 @@ def replay(audio, asr, diarizer, session):
         while ev:
             if any(wd["end_ms"] * 16 > start for wd in ev["words"]):
                 raise ValueError("word after EOF")
-            yield from session.submit(ev["round_id"], ev["words"])
+            yield from observe(session.submit(ev["round_id"], ev["words"]))
             ev = next(events, None)
-        yield from session.finish()
+        yield from observe(session.finish())
+        if rolling is not None:
+            rolling.finish()
 
 
 def _private_open(path, flags):
@@ -90,7 +108,28 @@ def main():
     a.add_argument(
         "--trace", help="optional raw activity and pre-freeze decision JSONL"
     )
+    a.add_argument("--rolling-log", help="opt in to independent rolling minutes JSONL")
+    a.add_argument("--rolling-config", help="window YAML (defaults to WindowConfig)")
+    for name in ("window", "hop", "warmup", "right-context"):
+        a.add_argument(f"--{name}-s", type=int)
     args = a.parse_args()
+    overrides = {
+        k: getattr(args, k)
+        for k in ("window_s", "hop_s", "warmup_s", "right_context_s")
+        if getattr(args, k) is not None
+    }
+    if not args.rolling_log and (args.rolling_config or overrides):
+        a.error("rolling options require --rolling-log")
+    if args.rolling_log and args.rolling_log in (args.trace, args.audit, args.state):
+        a.error("rolling log must be separate")
+    if args.rolling_log:
+        from .rolling import WindowConfig, FrameReviewer, RollingReview
+
+        profile = (
+            WindowConfig.load(args.rolling_config, **overrides)
+            if args.rolling_config
+            else WindowConfig(**overrides)
+        )
     if args.state and args.state in (args.trace, args.audit):
         a.error("state, trace and audit must use separate files")
     components = importlib.import_module(args.plugin).build(args) if args.plugin else {}
@@ -102,7 +141,19 @@ def main():
     enc = components.get("encode") or ResNet34LM.load(
         args.resnet, args.device, components.get("factory"), components.get("fbank")
     )
+    if args.rolling_log:
+        reviewer = components.get("review_window")
+        if reviewer is None:
+            infer = components.get("window_probs") or getattr(d, "offline", None)
+            if infer is None:
+                a.error("plugin needs review_window(job) or window_probs(pcm)")
+            reviewer = FrameReviewer(infer)
     with (
+        (
+            open(args.rolling_log, "x", encoding="utf8", opener=_private_open)
+            if args.rolling_log
+            else nullcontext()
+        ) as log,
         (
             open(args.state, "x", encoding="utf8", opener=_private_open)
             if args.state
@@ -138,8 +189,25 @@ def main():
             session = Recorder(
                 session, lambda row: print(json.dumps(row, allow_nan=False), file=state)
             )
-        for e in replay(args.wav, args.asr, d, session):
+        rolling = None
+        if log:
+            from dataclasses import asdict
+
+            def emit(row):
+                print(json.dumps(row, allow_nan=False), file=log, flush=True)
+
+            emit(
+                dict(
+                    kind="configuration",
+                    profile=asdict(profile),
+                    mode="synchronous_replay",
+                )
+            )
+            rolling = RollingReview(profile, reviewer, emit)
+        for e in replay(args.wav, args.asr, d, session, rolling=rolling):
             print(json.dumps(e, ensure_ascii=False), flush=True)
+        if log:
+            emit(dict(kind="done", end_ms=rolling.audio.end // 16))
 
 
 if __name__ == "__main__":

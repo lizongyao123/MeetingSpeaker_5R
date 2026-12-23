@@ -1,0 +1,13 @@
+# Opt in with --rolling-log. All times use the original PCM clock.
+window_s: 60
+hop_s: 15
+warmup_s: 60
+right_context_s: 5
+budget_s: 8
+# Conservative single-pass frame reviewer. Calibrate on held-out meetings.
+min_anchor_ms: 2000
+min_anchor_rounds: 2
+min_purity: 0.70
+min_confidence: 0.75
+min_margin: 0.30
+max_overlap: 0.12

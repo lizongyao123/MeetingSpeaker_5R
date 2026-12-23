@@ -24,6 +24,18 @@ def test_hf_cpu_stream():
     for mode in ["low_latency", "very_low_latency", "ultra_low_latency"]:
         p.set_streaming_mode(mode)
         d = Nemotron(model, p)
+        if mode == "low_latency":
+            split = len(wave) // 2
+            left = d.push(wave[:split])
+            cache = d.cache
+            offline = d.offline(wave)
+            assert d.cache is cache
+            assert offline.shape[1] == 8 and abs(len(offline) - len(wave) / 160) <= 1
+            joined = np.vstack([left, d.push(wave[split:], last=True)])
+            np.testing.assert_allclose(
+                joined, Nemotron(model, p).push(wave, last=True), atol=1e-5
+            )
+            d = Nemotron(model, p)
         a = np.vstack(
             [d.push(x) for x in np.array_split(wave, 67)] + [d.push([], last=True)]
         )

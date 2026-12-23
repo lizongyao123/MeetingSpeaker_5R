@@ -1,5 +1,9 @@
 # MeetingSpeaker 5R
 
+**[Win22 滚动重判与试跑](docs/Win22_ZH.md)** · [60 秒配置](rolling_win22.yaml) · [固定线上账本回放](experiments/win22_rows.py)
+
+默认保持原有五轮字幕行为。首轮建议在原始 5 分钟录音上用 60 秒窗口、15 秒步长、5 秒右上下文生成独立会议记录。运行 `python -m experiments.win22_smoke` 可用合成音频验证 60、120、300 秒三个窗口。需要安装 `.[rolling]` 或 `.[test]`。
+
 **[win20 弱候选补判、L2 状态回放与块级纪要](docs/Win20_ZH.md)** · [四轨新配置](speaker_rec_win20_4slot.yaml) · [四轨对照](speaker_rec_win19_4slot.yaml)
 
 **[win19 接入与验证](docs/Win19_ZH.md)** · [4 轨影子配置](speaker_rec_win19_4slot.yaml) · [30 分钟合成回放](experiments/win19_smoke.py)

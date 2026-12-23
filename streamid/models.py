@@ -37,6 +37,21 @@ class Nemotron:
             p,
         )
 
+    def offline(self, x):
+        """Score one self-contained window without touching any streaming cache."""
+        import torch
+
+        with torch.inference_mode():
+            inputs = self.p(
+                pcm(x).copy(),
+                sampling_rate=16000,
+                is_streaming=False,
+                return_tensors="pt",
+            )
+            inputs = inputs.to(self.model.device, dtype=self.model.dtype)
+            logits = self.model(**inputs).logits[0]
+            return logits.float().sigmoid().cpu().numpy()
+
     def push(self, x, last=False):
         import torch
 
