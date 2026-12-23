@@ -193,6 +193,9 @@ class Session:
         if y - x < self.c.min_query_ms:
             return
         y = min(y, x + 4000)
+        self._sample_range(t, x, y)
+
+    def _sample_range(self, t, x, y):
         key = (x, y)
         if key not in self.features:
             wave = self.audio.read(x * 16, y * 16)

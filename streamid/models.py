@@ -52,7 +52,21 @@ class Nemotron:
             logits = self.model(**inputs).logits[0]
             return logits.float().sigmoid().cpu().numpy()
 
+    def enable_history(self, period=None):
+        """Enable Win24 per-stream FIFO capture before any audio arrives."""
+        from .history import hf_cache
+
+        if self.cache is not None or self.frame or self.closed or len(self.buf):
+            raise RuntimeError("enable history on a fresh stream")
+        self.cache = hf_cache(self.model.config, period)
+
     def push(self, x, last=False):
+        rows = [p for p, _ in self.push_steps(x, last)]
+        return np.concatenate(rows) if rows else np.empty((0, 8), np.float32)
+
+    def push_steps(self, x, last=False):
+        """List of (new, pre-update FIFO) arrays, in forward order."""
+
         import torch
 
         if self.closed:
@@ -92,7 +106,12 @@ class Nemotron:
                         "Unexpected score length. Check processor and checkpoint pair."
                     )
                 self.cache = out.speaker_cache
-                rows.append(probs)
+                history = getattr(self.cache, "history", None)
+                rows.append(
+                    (probs, history.cpu().numpy() if history is not None else None)
+                )
+                if history is not None:
+                    self.cache.history = None
                 if tail:
                     break
                 start = 0 if first else p.audio_chunk_start(self.frame)
@@ -102,7 +121,7 @@ class Nemotron:
             self.closed = True
             self.cache = None
             self.buf = np.zeros(0, np.float32)
-        return np.concatenate(rows) if rows else np.empty((0, 8), np.float32)
+        return rows
 
 
 class ResNet34LM:

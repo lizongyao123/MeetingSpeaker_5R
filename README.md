@@ -1,5 +1,9 @@
 # MeetingSpeaker 5R
 
+**[Win24 实时五轮接入与实验](docs/Win24_ZH.md)** · [独立配置](live_win24.yaml) · [配对回放](experiments/win24.py)
+
+使用 RealtimeMeeting 或 RealtimeSession 启用新路径，原 Meeting 保持不变。无权重冒烟运行 `python -m experiments.win24 --demo --out win24_out_demo`。
+
 **[Win23 多窗口本地验证指南](docs/Win23_ZH.md)** · [实验配置](rolling_win23.yaml) · [批量回放与 CPU 对照](experiments/win23.py)
 
 运行 `python -m experiments.win23 --demo --out win23_out_demo`，验证固定步长、跨窗投票与重复修订统计。切换实验不改变默认五轮字幕。

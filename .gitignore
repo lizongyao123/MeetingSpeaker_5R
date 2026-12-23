@@ -19,3 +19,6 @@ demo_out/
 *.trace.json
 *.results.json
 win23_out*/
+
+# Win24 event replay outputs
+win24_out*/

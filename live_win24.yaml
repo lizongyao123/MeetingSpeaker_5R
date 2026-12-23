@@ -1,0 +1,19 @@
+# Opt in via RealtimeMeeting. Use Meeting for the unchanged Win23 path.
+live:
+  history: observe   # disabled | observe | apply
+  age_ms: 10000      # null for the strict five-round-only control
+  overlay_ms: 30000
+  gate: inherit      # inherit | stable
+  confirm_ms: 600
+  max_changes: 2
+  update_period: null  # HF cache only. Compare 222/128 in separate runs.
+# Only used when constructing a Shadow explicitly.
+rebuild:
+  replay_s: 90
+  anchors: 4
+  cooldown_s: 120
+  timeout_s: 15
+  holdout_s: 15
+  min_gain: 0.05
+  automatic: false
+  takeover: false
