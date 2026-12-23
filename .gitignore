@@ -14,3 +14,8 @@ demo_out/
 *.wav
 *.pcm
 *.jsonl
+
+# Local Win23 traces contain identity and timing data
+*.trace.json
+*.results.json
+win23_out*/

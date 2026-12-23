@@ -71,8 +71,14 @@ def run(wav, rows, profile, reviewer):
                     speaker,
                     row.get("status", "assigned"),
                 )
-                review.add(unit)
-                events.append(dict(round_id=sn, final=True, segments=[asdict(unit)]))
+                kept = review.add(unit)
+                segment = asdict(unit)
+                if profile.keep_overlaps or profile.trace_proposals:
+                    segment.update(
+                        arrival_ms=row["arrival_ms"],
+                        excluded=not kept or unit.status == "overlap",
+                    )
+                events.append(dict(round_id=sn, final=True, segments=[segment]))
                 row = next(records, None)
             if start < end:
                 review.tick()

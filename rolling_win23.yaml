@@ -1,0 +1,17 @@
+# P2 shadow profile. No score change in the upstream plugin for margin sweeps.
+window_s: 300
+hop_s: 15
+warmup_s: 60
+right_context_s: 5
+budget_s: 8
+min_confidence: 0.25
+min_margin: 0.0
+publish_margin: 0.20
+policy: max
+min_new_s: 5
+trace_proposals: true
+keep_overlaps: true
+short_window_s: 0
+long_hold_s: 60
+vp_floor: 0.60
+vp_gap: 0.15

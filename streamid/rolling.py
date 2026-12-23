@@ -9,6 +9,7 @@ import yaml
 
 from .session import Ring
 from .models import pcm
+from .fusion import Evidence, State, decide, POLICIES
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,15 @@ class WindowConfig:
     min_confidence: float = 0.75
     min_margin: float = 0.30
     max_overlap: float = 0.12
+    policy: str = "max"
+    publish_margin: float = 0.0
+    trace_proposals: bool = False
+    min_new_s: int = 5
+    short_window_s: int = 0
+    long_hold_s: int = 60
+    vp_floor: float = 0.60
+    vp_gap: float = 0.15
+    keep_overlaps: bool = False
 
     def __post_init__(self):
         for key in (
@@ -33,9 +43,26 @@ class WindowConfig:
             "right_context_s",
             "min_anchor_ms",
             "min_anchor_rounds",
+            "min_new_s",
+            "short_window_s",
+            "long_hold_s",
         ):
             if type(getattr(self, key)) is not int:
                 raise ValueError(key)
+        if (
+            self.policy not in POLICIES
+            or type(self.trace_proposals) is not bool
+            or type(self.keep_overlaps) is not bool
+            or self.min_new_s < 1
+            or self.long_hold_s < 0
+            or (
+                self.short_window_s != 0
+                and not self.hop_s + self.right_context_s
+                <= self.short_window_s
+                < self.window_s
+            )
+        ):
+            raise ValueError("invalid decision or adaptive settings")
         if not (
             0 <= self.right_context_s < self.warmup_s <= self.window_s
             and 0 < self.hop_s <= self.window_s - self.right_context_s
@@ -49,6 +76,9 @@ class WindowConfig:
             "min_confidence",
             "min_margin",
             "max_overlap",
+            "publish_margin",
+            "vp_floor",
+            "vp_gap",
         ):
             value = getattr(self, key)
             if type(value) not in (int, float) or not np.isfinite(value):
@@ -108,6 +138,8 @@ class Proposal:
     speaker: str
     confidence: float
     margin: float
+    original_cos: float | None = None
+    target_cos: float | None = None
 
 
 class FrameReviewer:
@@ -201,6 +233,7 @@ class RollingReview:
         self.pending = None
         self.closed = False
         self.last_end = 0
+        self.long_until = -1
 
     def push_audio(self, samples, start_sample):
         if self.closed or start_sample != self.audio.end:
@@ -213,7 +246,7 @@ class RollingReview:
     def add(self, row):
         if (
             self.closed
-            or row.start_ms < self.last_end
+            or row.start_ms < 0
             or row.start_ms >= row.end_ms
             or row.end_ms * 16 > self.audio.end
             or row.first < 0
@@ -224,8 +257,13 @@ class RollingReview:
             raise ValueError(
                 "expected ordered, non-overlapping frozen rows in available audio"
             )
+        if row.start_ms < self.last_end:
+            if self.config.keep_overlaps:
+                return False
+            raise ValueError("expected ordered, non-overlapping frozen rows")
         self.last_end = row.end_ms
         self.rows.append(row)
+        return True
 
     def observe(self, events):
         for e in events:
@@ -244,7 +282,23 @@ class RollingReview:
                     )
 
     def _snapshot(self, end, tail):
-        start = max(0, end - self.config.window_s * 1000)
+        size = self.config.window_s
+        if self.config.short_window_s:
+            recent = [
+                r
+                for r in self.rows
+                if r.start_ms >= end - self.config.short_window_s * 1000
+                and r.end_ms <= end
+            ]
+            # Use original, causally available labels only. Retain the larger audio ring.
+            if (
+                len({r.speaker for r in recent if r.anchor}) >= 4
+                or sum(not r.anchor for r in recent[-5:]) >= 2
+            ):
+                self.long_until = end + self.config.long_hold_s * 1000
+            if end > self.long_until:
+                size = self.config.short_window_s
+        start = max(0, end - size * 1000)
         cutoff = end if tail else end - self.config.right_context_s * 1000
         rows = tuple(r for r in self.rows if r.start_ms >= start and r.end_ms <= end)
         if not rows or not any(r.end_ms <= cutoff for r in rows):
@@ -261,6 +315,7 @@ class RollingReview:
         updates = []
         accepted = {}
         seen = set()
+        audit = []
         for p in proposals:
             if (
                 p.key not in rows
@@ -268,27 +323,51 @@ class RollingReview:
                 or p.speaker not in known
                 or not 0 <= p.confidence <= 1
                 or not 0 <= p.margin <= 1
+                or any(
+                    v is not None and not -1 <= v <= 1
+                    for v in (
+                        getattr(p, "original_cos", None),
+                        getattr(p, "target_cos", None),
+                    )
+                )
             ):
                 raise ValueError(
                     "invalid proposal, unmapped ID, duplicate or out of scope"
                 )
             seen.add(p.key)
             r = rows[p.key]
-            if (
-                p.confidence < self.config.min_confidence
-                or p.margin < self.config.min_margin
-            ):
-                continue
-            prev, margin = self.best.get(p.key, (r.speaker, -1))
-            if p.margin <= margin:
-                continue
-            accepted[p.key] = p.speaker, p.margin
-            if prev != p.speaker:
+            old = self.best.get(p.key, State(r.speaker))
+            v = Evidence(
+                job.end_ms,
+                p.speaker,
+                float(p.confidence),
+                float(p.margin),
+                *[
+                    None if x is None else float(x)
+                    for x in (
+                        getattr(p, "original_cos", None),
+                        getattr(p, "target_cos", None),
+                    )
+                ],
+            )
+            state, reason = decide(self.config, r.speaker, old, v)
+            if self.config.trace_proposals:
+                audit.append(
+                    dict(
+                        key=p.key,
+                        **asdict(v),
+                        previous=old.speaker,
+                        result=state.speaker,
+                        reason=reason,
+                    )
+                )
+            accepted[p.key] = state
+            if old.speaker != state.speaker:
                 updates.append(
                     dict(
                         **asdict(r),
-                        previous=prev,
-                        target=p.speaker,
+                        previous=old.speaker,
+                        target=state.speaker,
                         confidence=float(p.confidence),
                         margin=float(p.margin),
                     )
@@ -306,6 +385,11 @@ class RollingReview:
                 eligible=len(rows),
                 proposed=len(seen),
                 updates=updates,
+                **(
+                    dict(evidence=audit, eligible_keys=list(rows))
+                    if self.config.trace_proposals
+                    else {}
+                ),
             )
         )
         active = {r.key for r in self.rows}

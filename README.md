@@ -1,5 +1,9 @@
 # MeetingSpeaker 5R
 
+**[Win23 多窗口本地验证指南](docs/Win23_ZH.md)** · [实验配置](rolling_win23.yaml) · [批量回放与 CPU 对照](experiments/win23.py)
+
+运行 `python -m experiments.win23 --demo --out win23_out_demo`，验证固定步长、跨窗投票与重复修订统计。切换实验不改变默认五轮字幕。
+
 **[Win22 滚动重判与试跑](docs/Win22_ZH.md)** · [60 秒配置](rolling_win22.yaml) · [固定线上账本回放](experiments/win22_rows.py)
 
 默认保持原有五轮字幕行为。首轮建议在原始 5 分钟录音上用 60 秒窗口、15 秒步长、5 秒右上下文生成独立会议记录。运行 `python -m experiments.win22_smoke` 可用合成音频验证 60、120、300 秒三个窗口。需要安装 `.[rolling]` 或 `.[test]`。
